@@ -2,6 +2,97 @@ import { NextRequest, NextResponse } from 'next/server'
 import { sendMessage } from '@/lib/telegram'
 import { supabase } from '@/lib/supabase'
 
+// Asia/Tokyo 기준 오늘 날짜 문자열 (YYYY-MM-DD)
+function getTodayStrJST(): string {
+  const now = new Date()
+  const jst = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }))
+  const y = jst.getFullYear()
+  const m = String(jst.getMonth() + 1).padStart(2, '0')
+  const d = String(jst.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+// 기념일 파싱: 슬래시(/), 점(.), 연속 숫자 4자리 허용 (예: 03/15, 3.15, 0315)
+function parseMonthDay(input: string): { month: number; day: number } | null {
+  const cleaned = input.trim()
+  let month: number
+  let day: number
+
+  const sepMatch = cleaned.match(/^(\d{1,2})[\/.](\d{1,2})$/)
+  if (sepMatch) {
+    month = parseInt(sepMatch[1], 10)
+    day = parseInt(sepMatch[2], 10)
+  } else if (/^\d{4}$/.test(cleaned)) {
+    month = parseInt(cleaned.slice(0, 2), 10)
+    day = parseInt(cleaned.slice(2, 4), 10)
+  } else {
+    return null
+  }
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null
+  const testDate = new Date(2024, month - 1, day)
+  if (testDate.getMonth() !== month - 1 || testDate.getDate() !== day) return null
+
+  return { month, day }
+}
+
+// 일정 파싱: 슬래시(/), 점(.), 연속 숫자 8자리 허용 (예: 2026/05/10, 2026.5.10, 20260510)
+function parseFullDate(input: string): string | null {
+  const cleaned = input.trim()
+  let year: number
+  let month: number
+  let day: number
+
+  const sepMatch = cleaned.match(/^(\d{4})[\/.](\d{1,2})[\/.](\d{1,2})$/)
+  if (sepMatch) {
+    year = parseInt(sepMatch[1], 10)
+    month = parseInt(sepMatch[2], 10)
+    day = parseInt(sepMatch[3], 10)
+  } else if (/^\d{8}$/.test(cleaned)) {
+    year = parseInt(cleaned.slice(0, 4), 10)
+    month = parseInt(cleaned.slice(4, 6), 10)
+    day = parseInt(cleaned.slice(6, 8), 10)
+  } else {
+    return null
+  }
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null
+  const testDate = new Date(year, month - 1, day)
+  if (
+    testDate.getFullYear() !== year ||
+    testDate.getMonth() !== month - 1 ||
+    testDate.getDate() !== day
+  ) {
+    return null
+  }
+
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+// 월별 조회 파싱 (연도 + 월 직접 입력 필수):
+// - 슬래시(/) 또는 점(.) 구분: 2027/01, 2027.1
+// - 6자리 숫자(YYYYMM): 202701
+function parseYearMonth(input: string): { year: number; month: number } | null {
+  const cleaned = input.trim()
+
+  const sepMatch = cleaned.match(/^(\d{4})[\/.](\d{1,2})$/)
+  if (sepMatch) {
+    const year = parseInt(sepMatch[1], 10)
+    const month = parseInt(sepMatch[2], 10)
+    if (month >= 1 && month <= 12) return { year, month }
+    return null
+  }
+
+  if (/^\d{6}$/.test(cleaned)) {
+    const year = parseInt(cleaned.slice(0, 4), 10)
+    const month = parseInt(cleaned.slice(4, 6), 10)
+    if (month >= 1 && month <= 12) return { year, month }
+    return null
+  }
+
+  return null
+}
+
 async function getSession(chatId: number) {
   const { data } = await supabase
     .from('sessions')
@@ -41,6 +132,7 @@ export async function POST(req: NextRequest) {
   const chatId = message.chat.id
   const text = (message.text || '').trim()
   const firstName = message.from.first_name
+  const todayStr = getTodayStrJST()
 
   const user = await getOrCreateUser(chatId, firstName)
   const session = await getSession(chatId)
@@ -53,7 +145,7 @@ export async function POST(req: NextRequest) {
       `안녕하세요 ${firstName}님! 리마인더 봇입니다. 🔔\n\n` +
       `명령어 목록:\n` +
       `/add - 리마인더 등록\n` +
-      `/list - 리마인더 목록\n` +
+      `/list - 리마인더 목록 (기념일/일정/할 일/지난 일정)\n` +
       `/month - 월별 일정 확인\n` +
       `/delete - 리마인더 삭제\n` +
       `/done - 할 일 완료 처리\n` +
@@ -72,21 +164,30 @@ export async function POST(req: NextRequest) {
   // /list
   if (text === '/list') {
     await setSession(chatId, 'list_select_type', {})
-    await sendMessage(chatId, '어떤 종류를 볼까요?\n\n1. 기념일\n2. 일정\n3. 할 일')
+    await sendMessage(
+      chatId,
+      '어떤 종류를 볼까요?\n\n1. 기념일\n2. 일정 (예정)\n3. 할 일\n4. 지난 일정'
+    )
     return NextResponse.json({ ok: true })
   }
 
   // /delete
   if (text === '/delete') {
     await setSession(chatId, 'delete_select_type', {})
-    await sendMessage(chatId, '어떤 종류를 삭제할까요?\n\n1. 기념일\n2. 일정\n3. 할 일')
+    await sendMessage(
+      chatId,
+      '어떤 종류를 삭제할까요?\n\n1. 기념일\n2. 일정 (예정)\n3. 할 일\n4. 지난 일정'
+    )
     return NextResponse.json({ ok: true })
   }
 
   // /month
   if (text === '/month') {
     await setSession(chatId, 'month_select', {})
-    await sendMessage(chatId, '몇 월을 볼까요? (1-12)')
+    await sendMessage(
+      chatId,
+      '조회할 연도와 월을 입력해주세요.\n예: 2027/01, 2027.01, 202701'
+    )
     return NextResponse.json({ ok: true })
   }
 
@@ -106,7 +207,8 @@ export async function POST(req: NextRequest) {
 
     let msg = '✅ 완료할 항목을 선택해주세요.\n\n'
     todos.forEach((r: any, i: number) => {
-      const due = r.due_date ? ` (마감 ${r.due_date})` : ''
+      const overdue = r.due_date && r.due_date < todayStr ? ' ⚠️지남' : ''
+      const due = r.due_date ? ` (마감 ${r.due_date}${overdue})` : ''
       msg += `${i + 1}. ${r.title}${due}\n`
     })
 
@@ -156,13 +258,19 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: true })
   }
 
-  // step: month_select
+  // step: month_select (연도 + 월 직접 입력)
   if (step === 'month_select') {
-    const month = parseInt(text)
-    if (isNaN(month) || month < 1 || month > 12) {
-      await sendMessage(chatId, '1~12 사이의 숫자를 입력해주세요.')
+    const parsed = parseYearMonth(text)
+    if (!parsed) {
+      await sendMessage(
+        chatId,
+        '형식을 확인해주세요.\n예: 2027/01, 2027.01, 202701'
+      )
       return NextResponse.json({ ok: true })
     }
+
+    const { year, month } = parsed
+    const targetPrefix = `${year}-${String(month).padStart(2, '0')}-`
 
     const { data: allReminders } = await supabase
       .from('reminders')
@@ -172,21 +280,23 @@ export async function POST(req: NextRequest) {
 
     await clearSession(chatId)
 
-    const anniversaries = (allReminders || []).filter((r: any) => r.type === 'anniversary' && r.month === month)
-    const events = (allReminders || []).filter((r: any) => {
-      if (r.type !== 'event' || !r.event_date) return false
-      return new Date(r.event_date).getMonth() + 1 === month
-    })
+    const anniversaries = (allReminders || [])
+      .filter((r: any) => r.type === 'anniversary' && r.month === month)
+      .sort((a: any, b: any) => (a.day || 0) - (b.day || 0))
+
+    const events = (allReminders || [])
+      .filter((r: any) => r.type === 'event' && r.event_date && r.event_date.startsWith(targetPrefix))
+      .sort((a: any, b: any) => a.event_date.localeCompare(b.event_date))
 
     if (anniversaries.length === 0 && events.length === 0) {
-      await sendMessage(chatId, `${month}월에 등록된 일정이 없어요.`)
+      await sendMessage(chatId, `${year}년 ${month}월에 등록된 일정이 없어요.`)
       return NextResponse.json({ ok: true })
     }
 
-    let msg = `📅 ${month}월 일정\n`
+    let msg = `📅 ${year}년 ${month}월 일정\n`
 
     if (anniversaries.length > 0) {
-      msg += '\n🔁 기념일\n'
+      msg += '\n🔁 기념일 (매년)\n'
       anniversaries.forEach((r: any) => {
         const imp = r.importance === 'high' ? ' ⭐' : ''
         msg += `• ${r.title} (${r.month}월 ${r.day}일)${imp}\n`
@@ -197,7 +307,8 @@ export async function POST(req: NextRequest) {
       msg += '\n📅 일정\n'
       events.forEach((r: any) => {
         const imp = r.importance === 'high' ? ' ⭐' : ''
-        msg += `• ${r.title} (${r.event_date})${imp}\n`
+        const past = r.event_date < todayStr ? ' (지남)' : ''
+        msg += `• ${r.title} (${r.event_date})${imp}${past}\n`
       })
     }
 
@@ -207,20 +318,33 @@ export async function POST(req: NextRequest) {
 
   // step: list_select_type
   if (step === 'list_select_type') {
-    if (text !== '1' && text !== '2' && text !== '3') {
-      await sendMessage(chatId, '1, 2, 3 중에 입력해주세요.')
+    if (!['1', '2', '3', '4'].includes(text)) {
+      await sendMessage(chatId, '1, 2, 3, 4 중에 입력해주세요.')
       return NextResponse.json({ ok: true })
     }
-    const type = text === '1' ? 'anniversary' : text === '2' ? 'event' : 'todo'
-    const typeLabel = text === '1' ? '🔁 기념일' : text === '2' ? '📅 일정' : '✅ 할 일'
 
-    const { data: reminders } = await supabase
+    const type = text === '1' ? 'anniversary' : text === '3' ? 'todo' : 'event'
+    const isPastEvents = text === '4'
+    const typeLabel =
+      text === '1' ? '🔁 기념일' :
+      text === '2' ? '📅 예정된 일정' :
+      text === '3' ? '✅ 할 일' : '🕰️ 지난 일정'
+
+    let query = supabase
       .from('reminders')
       .select('*')
       .eq('user_id', user.id)
       .eq('type', type)
-      .order('created_at', { ascending: true })
 
+    if (text === '2') {
+      query = query.gte('event_date', todayStr).order('event_date', { ascending: true })
+    } else if (isPastEvents) {
+      query = query.lt('event_date', todayStr).order('event_date', { ascending: false })
+    } else {
+      query = query.order('created_at', { ascending: true })
+    }
+
+    const { data: reminders } = await query
     await clearSession(chatId)
 
     if (!reminders || reminders.length === 0) {
@@ -237,7 +361,8 @@ export async function POST(req: NextRequest) {
         const imp = r.importance === 'high' ? ' ⭐' : ''
         msg += `${i + 1}. ${r.title} (${r.event_date})${imp}\n`
       } else {
-        const due = r.due_date ? ` 마감 ${r.due_date}` : ''
+        const overdue = r.due_date && r.due_date < todayStr ? ' ⚠️마감 지남' : ''
+        const due = r.due_date ? ` (마감 ${r.due_date}${overdue})` : ''
         msg += `${i + 1}. ${r.title}${due}\n`
       }
     })
@@ -248,19 +373,33 @@ export async function POST(req: NextRequest) {
 
   // step: delete_select_type
   if (step === 'delete_select_type') {
-    if (text !== '1' && text !== '2' && text !== '3') {
-      await sendMessage(chatId, '1, 2, 3 중에 입력해주세요.')
+    if (!['1', '2', '3', '4'].includes(text)) {
+      await sendMessage(chatId, '1, 2, 3, 4 중에 입력해주세요.')
       return NextResponse.json({ ok: true })
     }
-    const type = text === '1' ? 'anniversary' : text === '2' ? 'event' : 'todo'
-    const typeLabel = text === '1' ? '🔁 기념일' : text === '2' ? '📅 일정' : '✅ 할 일'
 
-    const { data: reminders } = await supabase
+    const type = text === '1' ? 'anniversary' : text === '3' ? 'todo' : 'event'
+    const isPastEvents = text === '4'
+    const typeLabel =
+      text === '1' ? '🔁 기념일' :
+      text === '2' ? '📅 예정된 일정' :
+      text === '3' ? '✅ 할 일' : '🕰️ 지난 일정'
+
+    let query = supabase
       .from('reminders')
       .select('*')
       .eq('user_id', user.id)
       .eq('type', type)
-      .order('created_at', { ascending: true })
+
+    if (text === '2') {
+      query = query.gte('event_date', todayStr).order('event_date', { ascending: true })
+    } else if (isPastEvents) {
+      query = query.lt('event_date', todayStr).order('event_date', { ascending: false })
+    } else {
+      query = query.order('created_at', { ascending: true })
+    }
+
+    const { data: reminders } = await query
 
     if (!reminders || reminders.length === 0) {
       await clearSession(chatId)
@@ -323,12 +462,10 @@ export async function POST(req: NextRequest) {
     const title = data.title
 
     if (text === '1') {
-      // 완료 → 삭제
       await supabase.from('reminders').delete().eq('id', reminderId)
       await clearSession(chatId)
       await sendMessage(chatId, `🎉 '${title}' 완료! 수고하셨어요.`)
     } else {
-      // 연장
       const due = new Date()
       if (text === '2') due.setMonth(due.getMonth() + 3)
       else due.setFullYear(due.getFullYear() + 1)
@@ -337,8 +474,7 @@ export async function POST(req: NextRequest) {
 
       await supabase.from('reminders').update({ due_date: newDueDate }).eq('id', reminderId)
       await clearSession(chatId)
-      await sendMessage(chatId, `📅 '${title}' 마감일을 ${label} 연장했어요.
-새 마감일: ${newDueDate}`)
+      await sendMessage(chatId, `📅 '${title}' 마감일을 ${label} 연장했어요.\n새 마감일: ${newDueDate}`)
     }
     return NextResponse.json({ ok: true })
   }
@@ -432,7 +568,6 @@ export async function POST(req: NextRequest) {
 
   // step: input_title
   if (step === 'input_title') {
-    // 할 일은 마감일 선택으로
     if (data.type === 'todo') {
       await setSession(chatId, 'todo_select_due', { ...data, title: text })
       await sendMessage(chatId, '마감일을 설정해주세요.\n\n1. 3달 후\n2. 1년 후')
@@ -445,35 +580,32 @@ export async function POST(req: NextRequest) {
       title: text,
     })
     if (data.type === 'anniversary') {
-      await sendMessage(chatId, '날짜를 입력해주세요. (MM/DD 형식)\n예: 03/15')
+      await sendMessage(chatId, '날짜를 입력해주세요.\n예: 03/15, 03.15, 0315')
     } else {
-      await sendMessage(chatId, '날짜를 입력해주세요. (YYYY/MM/DD 형식)\n예: 2026/05/10')
+      await sendMessage(chatId, '날짜를 입력해주세요.\n예: 2026/05/10, 2026.05.10, 20260510')
     }
     return NextResponse.json({ ok: true })
   }
 
   // step: input_month_day (기념일)
   if (step === 'input_month_day') {
-    const match = text.match(/^(\d{1,2})\/(\d{1,2})$/)
-    if (!match) {
-      await sendMessage(chatId, 'MM/DD 형식으로 입력해주세요.\n예: 03/15')
+    const parsed = parseMonthDay(text)
+    if (!parsed) {
+      await sendMessage(chatId, '날짜 형식을 확인해주세요.\n예: 03/15, 03.15, 0315')
       return NextResponse.json({ ok: true })
     }
-    const month = parseInt(match[1])
-    const day = parseInt(match[2])
-    await setSession(chatId, 'select_importance', { ...data, month, day })
+    await setSession(chatId, 'select_importance', { ...data, month: parsed.month, day: parsed.day })
     await sendMessage(chatId, '중요도를 선택해주세요.\n\n1. 중요 (1달 전부터 알림)\n2. 일반 (1주일 전부터 알림)')
     return NextResponse.json({ ok: true })
   }
 
   // step: input_date (일정)
   if (step === 'input_date') {
-    const match = text.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/)
-    if (!match) {
-      await sendMessage(chatId, 'YYYY/MM/DD 형식으로 입력해주세요.\n예: 2026/05/10')
+    const event_date = parseFullDate(text)
+    if (!event_date) {
+      await sendMessage(chatId, '날짜 형식을 확인해주세요.\n예: 2026/05/10, 2026.05.10, 20260510')
       return NextResponse.json({ ok: true })
     }
-    const event_date = `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`
     await setSession(chatId, 'select_importance', { ...data, event_date })
     await sendMessage(chatId, '중요도를 선택해주세요.\n\n1. 중요 (1달 전부터 알림)\n2. 일반 (1주일 전부터 알림)')
     return NextResponse.json({ ok: true })
@@ -488,7 +620,6 @@ export async function POST(req: NextRequest) {
     const importance = text === '1' ? 'high' : 'normal'
     const finalData = { ...data, importance }
 
-    // 마감일: 등록일 + 3달 (todo만)
     const dueDate = finalData.type === 'todo'
       ? (() => {
           const d = new Date()
